@@ -1,7 +1,7 @@
 export {
-    startFireAndForgetProxy,
-    startResumableProxy,
-    type FireAndForgetProxy,
-    type ResumableProxy,
+    startProxy,
+    type Proxied,
     type ProxyHandle,
+    type ProxyOptions,
+    type KeyExtractor,
 } from "./proxxy";

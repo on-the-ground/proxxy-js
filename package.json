@@ -1,9 +1,12 @@
 {
-  "name": "@on-the-ground/proxxy-js",
+  "name": "@on-the-ground/proxxy",
   "version": "0.1.0",
   "description": "Async proxies that route method calls through partitioned daemon queues, with per-key ordering and cross-key concurrency.",
   "license": "MIT",
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     ".": {
       "import": "./dist/index.mjs",
@@ -22,7 +25,9 @@
   "scripts": {
     "clean": "rm -rf dist",
     "build": "yarn clean && rollup -c",
-    "test": "vitest run"
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "prepublishOnly": "yarn typecheck && yarn test && yarn build"
   },
   "keywords": [
     "proxy",
@@ -33,7 +38,7 @@
     "queue"
   ],
   "dependencies": {
-    "@on-the-ground/daemonizer": "^0.2.0"
+    "@on-the-ground/daemonizer": "^0.2.1"
   },
   "devDependencies": {
     "@rollup/plugin-typescript": "^12.1.4",

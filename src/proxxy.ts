@@ -1,18 +1,15 @@
-import {PartitionedDaemon, SignalSource} from "@on-the-ground/daemonizer";
+import {Daemon, PartitionedDaemon, SignalSource} from "@on-the-ground/daemonizer";
 
-type MethodCall = {
-    kind: "call" | "set";
+export type KeyExtractor = (method: string | symbol, args: unknown[]) => number;
+
+type QueuedCall = {
     method: string | symbol;
     args: unknown[];
-    resolve?: (value: unknown) => void;
-    reject?: (error: unknown) => void;
+    resolve: (value: unknown) => void;
+    reject: (error: unknown) => void;
 };
 
-export type FireAndForgetProxy<T> = {
-    [K in keyof T]: T[K] extends (...args: infer A) => unknown ? (...args: A) => Promise<void> : never;
-};
-
-export type ResumableProxy<T> = {
+export type Proxied<T> = {
     [K in keyof T]: T[K] extends (...args: infer A) => infer R
         ? (...args: A) => Promise<Awaited<R>>
         : never;
@@ -23,125 +20,102 @@ export type ProxyHandle<T> = {
     close: () => Promise<void>;
 };
 
-// reportError() is a browser/worker global with no Node.js equivalent; fall back to console.error there.
-const surfaceUncaught: (e: unknown) => void =
-    typeof reportError === "function" ? reportError : (e) => console.error(e);
+export type ProxyOptions = {
+    /** Number of independent shards, each backed by its own instance of `constructor`. Defaults to 1 (no sharding). */
+    partitionCount?: number;
+    /**
+     * Routes a call to a shard by hashing a key derived from it (e.g. an entity id in `args`).
+     * Calls that must observe each other's effects (same underlying entity) need to map to the
+     * same shard — otherwise they land on independently constructed, mutually invisible instances.
+     * Defaults to always routing to shard 0, which is only correct when `partitionCount` is 1.
+     */
+    keyExtractor?: KeyExtractor;
+    /** Queue capacity per shard. Defaults to the underlying daemon's default (10). */
+    bufferSizePerPartition?: number;
+};
 
-function hashMethodKey(method: string | symbol): number {
-    const str = typeof method === "symbol" ? (method.description ?? method.toString()) : method;
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-        hash = (hash * 31 + str.charCodeAt(i)) | 0;
-    }
-    return hash;
-}
+/**
+ * Wraps `partitionCount` independent instances (one per shard, built via `constructor`) behind a
+ * single proxy. Method calls are routed to a shard by `keyExtractor`; calls on the same shard
+ * are strictly ordered, calls on different shards run concurrently. Every call returns a
+ * Promise that resolves with the method's result or rejects with whatever it threw.
+ *
+ * `constructor`'s methods must be defined with regular method syntax (`method() {}`), not as
+ * arrow-function class fields (`method = () => {}`) — only the former is visible on
+ * `constructor.prototype`, which is how proxied methods are told apart from plain properties
+ * without needing a throwaway instance. This isn't a functional loss here: every call is
+ * dispatched via `fn.apply(instance, args)` regardless of method style, so arrow fields'
+ * usual benefit (auto-bound `this`) is moot inside proxxy.
+ */
+export function startProxy<T extends object>(
+    constructor: new () => T,
+    signal: AbortSignal,
+    options: ProxyOptions = {}
+): ProxyHandle<Proxied<T>> {
+    const partitionCount = options.partitionCount ?? 1;
+    const keyExtractor = options.keyExtractor ?? (() => 0);
 
-function intercept<T extends object>(
-    instance: T,
-    onCall: (method: string | symbol, args: unknown[]) => unknown,
-    onSet: (prop: string | symbol, value: unknown) => unknown
-): T {
-    return new Proxy(instance, {
-        get(target, prop: string | symbol) {
-            const value = (target as Record<string | symbol, unknown>)[prop];
-            if (typeof value !== "function") return value;
-            return (...args: unknown[]) => onCall(prop, args);
-        },
-        set(_target, prop: string | symbol, value: unknown) {
-            onSet(prop, value);
-            return true;
-        },
-    });
-}
-
-export function startFireAndForgetProxy<T extends object>(
-    instance: T,
-    signal: AbortSignal
-): ProxyHandle<FireAndForgetProxy<T>> {
-    const daemon = new PartitionedDaemon<MethodCall, SignalSource>(
-        signal,
-        async (_ctx, call) => {
-            if (call.kind === "set") {
-                (instance as Record<string | symbol, unknown>)[call.method] = call.args[0];
-                call.resolve?.(undefined);
-                return;
-            }
-            const fn = (instance as Record<string | symbol, unknown>)[call.method];
-            if (typeof fn === "function") {
-                try {
-                    await (fn as (...a: unknown[]) => unknown).apply(instance, call.args);
-                } catch (e) {
-                    // fire-and-forget: errors don't propagate to the caller,
-                    // but must still surface as uncaught rather than vanish silently.
-                    surfaceUncaught(e);
-                }
-            }
-            call.resolve?.(undefined);
-        },
-        (call) => hashMethodKey(call.method)
-    );
-
-    const dispatch = (kind: MethodCall["kind"], method: string | symbol, args: unknown[]) =>
-        new Promise<void>((resolve) => {
-            daemon.pushEvent({ kind, method, args, resolve: () => resolve() }).then(
-                (accepted) => {
-                    if (!accepted) resolve();
+    const router = new PartitionedDaemon<QueuedCall, SignalSource>(
+        () => {
+            // Built once per partition, not per call — calls routed to this shard must observe
+            // each other's effects on the same instance, not start over from scratch every time.
+            const instance = new constructor();
+            return new Daemon<QueuedCall, SignalSource>(
+                signal,
+                async (_ctx, call) => {
+                    const fn = (instance as Record<string | symbol, unknown>)[call.method];
+                    if (typeof fn !== "function") {
+                        call.reject(new TypeError(`'${String(call.method)}' is not a method`));
+                        return;
+                    }
+                    try {
+                        call.resolve(await (fn as (...a: unknown[]) => unknown).apply(instance, call.args));
+                    } catch (e) {
+                        call.reject(e);
+                    }
                 },
-                () => resolve()
+                options.bufferSizePerPartition
             );
-        });
-
-    return {
-        proxy: intercept(
-            instance,
-            (method, args) => dispatch("call", method, args),
-            (prop, value) => dispatch("set", prop, [value])
-        ) as unknown as FireAndForgetProxy<T>,
-        close: () => daemon.close(),
-    };
-}
-
-export function startResumableProxy<T extends object>(
-    instance: T,
-    signal: AbortSignal
-): ProxyHandle<ResumableProxy<T>> {
-    const daemon = new PartitionedDaemon<MethodCall, SignalSource>(
-        signal,
-        async (_ctx, call) => {
-            if (call.kind === "set") {
-                (instance as Record<string | symbol, unknown>)[call.method] = call.args[0];
-                call.resolve?.(undefined);
-                return;
-            }
-            const fn = (instance as Record<string | symbol, unknown>)[call.method];
-            if (typeof fn !== "function") return;
-            try {
-                const result = await (fn as (...a: unknown[]) => unknown).apply(instance, call.args);
-                call.resolve?.(result);
-            } catch (e) {
-                call.reject?.(e);
-            }
         },
-        (call) => hashMethodKey(call.method)
+        partitionCount,
+        (call) => keyExtractor(call.method, call.args)
     );
 
-    const dispatch = (kind: MethodCall["kind"], method: string | symbol, args: unknown[]) =>
+    const dispatch = (method: string | symbol, args: unknown[]) =>
         new Promise<unknown>((resolve, reject) => {
-            daemon.pushEvent({ kind, method, args, resolve, reject }).then(
-                (accepted) => {
-                    if (!accepted) reject(new Error(`proxxy: cannot dispatch '${String(method)}', proxy is closed`));
-                },
-                reject
-            );
+            router.pushEvent({method, args, resolve, reject}).then((accepted) => {
+                if (!accepted) reject(new Error(`proxxy: cannot dispatch '${String(method)}', proxy is closed`));
+            }, reject);
         });
 
+    const proxy = new Proxy({} as object, {
+        get(_target, method: string | symbol) {
+            // State lives per-shard now, so there's no single coherent value to hand back for a
+            // plain field read — only methods (routed and queued per shard) are supported. The
+            // shape comes straight from the class prototype, so no throwaway instance is needed
+            // just to answer "is this a method". This only sees conventional prototype methods —
+            // arrow-function class fields live on the instance, not the prototype, and won't be
+            // recognized here.
+            const shape = (constructor.prototype as Record<string | symbol, unknown>)[method];
+            if (typeof shape !== "function") {
+                throw new TypeError(
+                    `proxxy: '${String(method)}' is not a method — direct property access isn't supported on a sharded proxy`
+                );
+            }
+            return (...args: unknown[]) => dispatch(method, args);
+        },
+        set(_target, prop: string | symbol) {
+            // Without a `set` trap, an unhandled writing would silently succeed against the
+            // internal dummy target instead of touching any real shard — worse than a no-op,
+            // since it looks like it worked. Fail loudly instead, same as get().
+            throw new TypeError(
+                `proxxy: '${String(prop)}' cannot be set — direct property access isn't supported on a sharded proxy`
+            );
+        },
+    }) as Proxied<T>;
+
     return {
-        proxy: intercept(
-            instance,
-            (method, args) => dispatch("call", method, args),
-            // set() must return synchronously, so a rejected write has nowhere to surface but reportError.
-            (prop, value) => dispatch("set", prop, [value]).catch(surfaceUncaught)
-        ) as ResumableProxy<T>,
-        close: () => daemon.close(),
+        proxy,
+        close: () => router.close(),
     };
 }

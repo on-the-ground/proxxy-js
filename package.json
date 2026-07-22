@@ -1,6 +1,6 @@
 {
   "name": "@on-the-ground/proxxy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Async proxies that route method calls through partitioned daemon queues, with per-key ordering and cross-key concurrency.",
   "license": "MIT",
   "type": "module",
@@ -9,6 +9,7 @@
   },
   "exports": {
     ".": {
+      "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",
       "require": "./dist/index.cjs"
     }
@@ -38,7 +39,7 @@
     "queue"
   ],
   "dependencies": {
-    "@on-the-ground/daemonizer": "^0.2.1"
+    "@on-the-ground/daemonizer": "^0.2.2"
   },
   "devDependencies": {
     "@rollup/plugin-typescript": "^12.1.4",

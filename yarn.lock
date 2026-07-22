@@ -180,10 +180,10 @@
     "@jridgewell/resolve-uri" "^3.1.0"
     "@jridgewell/sourcemap-codec" "^1.4.14"
 
-"@on-the-ground/daemonizer@^0.2.1":
-  version "0.2.1"
-  resolved "https://registry.yarnpkg.com/@on-the-ground/daemonizer/-/daemonizer-0.2.1.tgz#186125c2cb917f50583ec380e962938bd89d8aeb"
-  integrity sha512-S9ftVFfPMk/MisDJ8gYq8DRM8VMkTViTeaan7bhAxSlwIzDT+vgVr5bSNkJ5c2TVKSa3yAJl4gVr8DIoGAf5fg==
+"@on-the-ground/daemonizer@^0.2.2":
+  version "0.2.2"
+  resolved "https://registry.npmjs.org/@on-the-ground/daemonizer/-/daemonizer-0.2.2.tgz#98e38612d34e5e8811097f6f21c2cdd4725c4384"
+  integrity sha512-HYSc9IAkZ7/Wne/Tl7lSeeJ56N2+abXk8T7aZDjwuCjHZUHodx66whlxPobKU6q2LumQmeo/eLKQir9sqmHYvg==
   dependencies:
     nanoid "3.3.4"
     tslib "^2.8.1"

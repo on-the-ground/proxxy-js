@@ -100,6 +100,10 @@ A call that takes longer, time in the queue included, rejects with `CallTimeoutE
   finishes, so that the next call never overlaps it. Give the method a way to end, such as a
   socket timeout; until it does, later calls on that shard time out as well.
 
+When something holds the event loop, such as a long synchronous method, no timer can fire. A call
+that has not started by its time still never runs, but one that finishes meanwhile delivers its
+result, late as it is: a known outcome is worth more than an error that leaves it open.
+
 ### Objects built by a function
 
 `startProxyFrom` takes a factory in place of a class. It is called once per shard:

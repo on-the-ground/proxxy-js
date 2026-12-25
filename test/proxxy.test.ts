@@ -381,6 +381,26 @@ describe("startProxy", () => {
         });
     });
 
+    describe("a keyExtractor that ends the proxy", () => {
+        for (const how of ["abort", "close"] as const) {
+            for (const via of ["proxy", "tryProxy"] as const) {
+                it(`rejects the ${via} call it was asked about on ${how}, and does not run it`, async () => {
+                    const work = vi.fn();
+                    const handle = startProxyFrom(() => ({ work: () => work() }), controller.signal, {
+                        keyExtractor: () => {
+                            if (how === "abort") controller.abort();
+                            else void handle.close();
+                            return 0;
+                        },
+                    });
+                    const hang = new Promise((_, reject) => setTimeout(() => reject(new Error("HUNG")), 500));
+                    await expect(Promise.race([handle[via].work(), hang])).rejects.toThrow(/aborted|closed/);
+                    expect(work).not.toHaveBeenCalled();
+                });
+            }
+        }
+    });
+
     describe("callTimeoutMs", () => {
         beforeEach(() => void vi.useFakeTimers());
         afterEach(() => void vi.useRealTimers());
@@ -435,6 +455,39 @@ describe("startProxy", () => {
             while (performance.now() < until);
             await expect(call).resolves.toMatchObject(["rejected", { name: "CallTimeoutError", started: false }]);
             expect(manual.started).toEqual([]);
+            await close();
+        });
+
+        it("counts the time that keyExtractor takes", async () => {
+            const work = vi.fn();
+            const { proxy } = startProxyFrom(() => ({ work: () => work() }), controller.signal, {
+                callTimeoutMs: 1000,
+                keyExtractor: () => {
+                    vi.advanceTimersByTime(1000);
+                    return 0;
+                },
+            });
+            await expect(outcome(proxy.work())).resolves.toMatchObject([
+                "rejected",
+                { name: "CallTimeoutError", started: false },
+            ]);
+            expect(work).not.toHaveBeenCalled();
+        });
+
+        it("delivers a result that a held event loop made late", async () => {
+            vi.useRealTimers();
+            const { proxy, close } = startProxyFrom(
+                () => ({
+                    work: () => {
+                        const until = performance.now() + 20;
+                        while (performance.now() < until);
+                        return "done";
+                    },
+                }),
+                controller.signal,
+                { callTimeoutMs: 5 }
+            );
+            await expect(proxy.work()).resolves.toBe("done");
             await close();
         });
 

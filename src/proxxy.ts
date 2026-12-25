@@ -59,6 +59,9 @@ export type ProxyOptions = {
      * A call still queued by then never runs. One already running keeps its shard until it actually
      * finishes, because the next call would otherwise overlap it. At most 2147483647, the longest
      * delay a timer can hold. Defaults to no limit.
+     *
+     * If something holds the event loop past the limit, a call that finishes meanwhile still delivers
+     * its result: a known outcome is worth more than an error that leaves it open.
      */
     callTimeoutMs?: number;
 };
@@ -220,14 +223,17 @@ function start<T extends object>(
     /** Hands a new call to `push`, which queues it, has it wait for room, or drops it. */
     const dispatch = (method: string | symbol, args: unknown[], push: (call: QueuedCall) => void) =>
         new Promise<unknown>((resolve, reject) => {
+            const deadline = callTimeoutMs === undefined ? Infinity : performance.now() + callTimeoutMs;
+            const partition = partitionOf(method, args); // If it throws, the promise rejects.
+            // Checked after keyExtractor, which may itself abort or close.
             if (signal.aborted) return reject(signal.reason);
             if (closed) return reject(closedError(method));
             let timer: ReturnType<typeof setTimeout> | undefined;
             const call: QueuedCall = {
                 method,
                 args,
-                partition: partitionOf(method, args), // If it throws, the promise rejects.
-                deadline: callTimeoutMs === undefined ? Infinity : performance.now() + callTimeoutMs,
+                partition,
+                deadline,
                 resolve: (value) => {
                     clearTimeout(timer);
                     resolve(value);

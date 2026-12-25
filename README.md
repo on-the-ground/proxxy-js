@@ -17,9 +17,11 @@ src/
 - Wraps a `constructor` — not a live instance — and builds one independent instance per shard (via `new constructor()`), so shards never share mutable state
 - A caller-supplied `keyExtractor` routes each call to a shard; calls routed to the same shard are strictly ordered, calls on different shards run concurrently
 - Every call returns `Promise<Awaited<R>>`, propagating the method's result or thrown error straight back to the caller — proxxy never swallows or redirects errors, that's the caller's call
-- Cancellation via `AbortSignal`; `close()` returns a `Promise<void>` that resolves once every shard has fully drained
+- A bounded queue between the call and the method: when it is full, `proxy` waits for room and `tryProxy` refuses — see [Backpressure](#backpressure)
+- Optional time limit per call
+- Cancellation via `AbortSignal`: calls that have not started, and later ones, reject with the signal's reason; `close()` returns a `Promise<void>` that resolves once every shard has fully drained
 - Only methods are proxied — plain property access (get and set) throws, since a single field has no coherent value once state is sharded
-- Proxied methods must use regular method syntax (`method() {}`), not arrow-function class fields (`method = () => {}`) — see [Method syntax](#method-syntax) below
+- With `startProxy`, proxied methods must use regular method syntax (`method() {}`), not arrow-function class fields (`method = () => {}`) — see [Method syntax](#method-syntax) below
 
 ## Usage
 
@@ -51,9 +53,56 @@ await close();
 Wrapping a single object with no sharding at all is just the default: omit `partitionCount`
 (defaults to `1`) and `keyExtractor` (defaults to always routing to shard 0).
 
+### Backpressure
+
+Each shard runs one call at a time and queues up to `bufferSizePerPartition` more (default 10).
+A caller chooses what happens when that queue is full:
+
+```ts
+const { proxy, tryProxy } = startProxy(Account, controller.signal);
+
+await proxy.deposit("acct-1", 100);              // waits for room
+
+const deposit = tryProxy.deposit("acct-1", 100); // never waits for room
+if (!deposit) return busy();                     // undefined: refused, the method did not run
+await deposit;
+```
+
+Both share the same queues. Waiting suits calls made in the middle of some work; refusing suits
+the place where work begins, since nothing has been done yet.
+
+### Time limit
+
+```ts
+startProxy(Account, controller.signal, { callTimeoutMs: 3000 });
+```
+
+A call that takes longer, time in the queue included, rejects with `CallTimeoutError`. Its
+`started` tells whether the method ever ran:
+
+- `false` — it was still queued, and never will run.
+- `true` — it was running. It may still take effect, and it keeps its shard until it actually
+  finishes, so that the next call never overlaps it. Give the method a way to end, such as a
+  socket timeout; until it does, later calls on that shard time out as well.
+
+### Objects built by a function
+
+`startProxyFrom` takes a factory in place of a class. It is called once per shard:
+
+```ts
+const { proxy } = startProxyFrom(() => redisStore(connection), controller.signal, {
+  partitionCount: 32,
+  keyExtractor: (_method, args) => hashOf(args[0] as string),
+});
+```
+
+Any function on the object it returns is a method, arrow functions included. Shards share state
+if the factory returns the same object, or objects over the same connection. That is fine when
+sharding is only there to order and limit the calls.
+
 ## Method syntax
 
-Define proxied methods with regular method syntax:
+This applies to `startProxy`. Define proxied methods with regular method syntax:
 
 ```ts
 class Account {

@@ -1,15 +1,23 @@
 # @on-the-ground/proxxy
 
 Async proxies that shard an object across N independently-constructed instances and dispatch
-method calls onto per-shard [`@on-the-ground/daemonizer`](https://github.com/on-the-ground/daemonizer)
+method calls onto per-shard [`@on-the-ground/daemonizer`](https://github.com/on-the-ground/daemonizer-js)
 `Daemon` queues — a JS/TS counterpart to [proxxy](https://github.com/on-the-ground/proxxy) (JVM).
+
+## 🚀 Installation
+
+```bash
+yarn add @on-the-ground/proxxy
+# or
+npm install @on-the-ground/proxxy
+```
 
 ## 📁 Directory Structure
 
 ```
 src/
 ├── index.ts   # Entry point
-└── proxxy.ts  # startProxy
+└── proxxy.ts  # startProxy, startProxyFrom
 ```
 
 ## ✅ Features

@@ -1,6 +1,6 @@
 {
   "name": "@on-the-ground/proxxy",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Async proxies that route method calls through partitioned daemon queues, with per-key ordering and cross-key concurrency.",
   "license": "MIT",
   "type": "module",

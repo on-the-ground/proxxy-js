@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { CallTimeoutError, startProxy, startProxyFrom } from "../src";
 
 class Account {
@@ -28,6 +28,42 @@ function hashStr(s: string): number {
     for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
     return h;
 }
+
+/** Each call runs until the test finishes it. */
+class Manual {
+    readonly started: string[] = [];
+    private readonly finishers = new Map<string, () => void>();
+    private readonly watchers: Array<() => void> = [];
+
+    async run(id: string): Promise<string> {
+        this.started.push(id);
+        const finished = new Promise<void>((resolve) => this.finishers.set(id, resolve));
+        for (const check of this.watchers) check();
+        await finished;
+        return id;
+    }
+
+    /** Resolves once the call has started. */
+    start(id: string): Promise<void> {
+        return new Promise((resolve) => {
+            const check = () => {
+                if (this.started.includes(id)) resolve();
+            };
+            this.watchers.push(check);
+            check();
+        });
+    }
+
+    finish(id: string) {
+        this.finishers.get(id)!();
+    }
+}
+
+/** How a call ended, as a value, so that no rejection is ever unhandled. */
+const outcome = (call: Promise<unknown>) =>
+    call.then((value) => ["resolved", value] as const, (error) => ["rejected", error] as const);
+
+const byFirstArg = (_method: string | symbol, args: unknown[]) => Number(args[0]);
 
 describe("startProxy", () => {
     let controller: AbortController;
@@ -117,23 +153,38 @@ describe("startProxy", () => {
         });
 
         it("actually runs different shards concurrently rather than serializing behind one queue", async () => {
-            const { proxy, close } = startProxy(Account, controller.signal, {
-                partitionCount: 4,
-                keyExtractor: (_m, args) => hashStr(args[0] as string),
+            const shards = [new Manual(), new Manual()];
+            const { proxy, close } = startProxyFrom((i) => shards[i], controller.signal, {
+                partitionCount: 2,
+                keyExtractor: byFirstArg,
             });
 
-            const log: string[] = [];
-            const track = async (id: string) => {
-                log.push(`${id}:start`);
-                await proxy.deposit(id, 1);
-                log.push(`${id}:end`);
-            };
-            await Promise.all([track("acct-a"), track("acct-b")]);
+            const calls = [proxy.run("0"), proxy.run("1")];
+            // Neither has finished, so both starting means that they overlap.
+            await Promise.all([shards[0].start("0"), shards[1].start("1")]);
+            shards[0].finish("0");
+            shards[1].finish("1");
+            await expect(Promise.all(calls)).resolves.toEqual(["0", "1"]);
 
-            // if they were serialized, acct-a would fully start+end before acct-b starts
-            expect(log[0]).toBe("acct-a:start");
-            expect(log[1]).toBe("acct-b:start");
+            await close();
+        });
 
+        it("gives different keys the same instance when they share a shard", async () => {
+            const { proxy, close } = startProxy(Account, controller.signal, {
+                partitionCount: 2,
+                keyExtractor: byFirstArg,
+            });
+
+            await proxy.deposit("1", 100);
+            await expect(proxy.deposit("3", 5)).resolves.toBe(105); // 3 % 2 === 1 % 2
+            await expect(proxy.deposit("2", 5)).resolves.toBe(5);
+
+            await close();
+        });
+
+        it("rejects a key that is not an integer", async () => {
+            const { proxy, close } = startProxy(Account, controller.signal, { keyExtractor: byFirstArg });
+            await expect(proxy.deposit("not a number", 1)).rejects.toThrow(/keyExtractor/);
             await close();
         });
 
@@ -212,100 +263,197 @@ describe("startProxy", () => {
         });
     });
 
-    /** Each call runs until the test finishes it. */
-    class Manual {
-        readonly started: string[] = [];
-        private readonly finishers = new Map<string, () => void>();
+    describe("order on one shard", () => {
+        it("runs calls in the order they were made, also when some wait for room", async () => {
+            // A call that ends lets the next one leave the queue a few microtasks later. Newcomers at
+            // any of those moments must not get ahead of the ones already waiting.
+            for (let delay = 0; delay < 16; delay++) {
+                const ran: string[] = [];
+                const accepted: string[] = [];
+                const { proxy, tryProxy, close } = startProxyFrom(
+                    () => ({ run: async (id: string) => void ran.push(id) }),
+                    controller.signal,
+                    { bufferSizePerPartition: 1 }
+                );
+                const calls: Array<Promise<unknown>> = [];
+                const call = (id: string, via: { run: (id: string) => Promise<void> | undefined }) => {
+                    const result = via.run(id);
+                    if (!result) return;
+                    accepted.push(id);
+                    calls.push(result);
+                };
+                for (const id of ["a", "b", "c", "d", "e"]) call(id, proxy);
+                await calls[0];
+                for (let i = 0; i < delay; i++) await null;
+                call("late, may be refused", tryProxy);
+                call("late", proxy);
+                await Promise.all(calls);
+                expect(ran).toEqual(accepted);
+                await close();
+            }
+        });
 
-        async run(id: string): Promise<string> {
-            this.started.push(id);
-            await new Promise<void>((resolve) => this.finishers.set(id, resolve));
-            return id;
-        }
+        it("refuses through tryProxy while others wait for room", async () => {
+            const manual = new Manual();
+            const { proxy, tryProxy, close } = startProxyFrom(() => manual, controller.signal, { bufferSizePerPartition: 1 });
+            const calls = ["running", "queued", "waiting"].map((id) => proxy.run(id));
+            await manual.start("running");
+            expect(tryProxy.run("refused")).toBeUndefined();
+            for (const id of ["running", "queued", "waiting"]) {
+                await manual.start(id);
+                manual.finish(id);
+            }
+            await Promise.all(calls);
+            expect(manual.started).toEqual(["running", "queued", "waiting"]);
+            await close();
+        });
+    });
 
-        finish(id: string) {
-            this.finishers.get(id)!();
-        }
-    }
-    const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
-    const settled = (p: Promise<unknown>) =>
-        Promise.race([p.then((v) => ["resolved", v], (e) => ["rejected", e]), tick(300).then(() => ["HUNG"])]);
-
-    describe("abort — no call is left hanging", () => {
+    describe("abort", () => {
         it("rejects queued, waiting and later calls with the signal's reason, and lets the running one finish", async () => {
             const manual = new Manual();
             const { proxy, tryProxy } = startProxyFrom(() => manual, controller.signal, { bufferSizePerPartition: 1 });
             const running = proxy.run("running");
-            await tick();
-            const queued = settled(proxy.run("queued"));
-            const waiting = settled(proxy.run("waiting for room"));
-            await tick();
+            const pending = [outcome(proxy.run("queued")), outcome(proxy.run("waiting for room"))];
+            await manual.start("running");
             const reason = new Error("shutting down");
             controller.abort(reason);
 
-            const later = [proxy.run("later"), tryProxy.run("later")!].map(settled);
-            for (const outcome of await Promise.all([queued, waiting, ...later])) {
-                expect(outcome).toEqual(["rejected", reason]);
-            }
+            pending.push(outcome(proxy.run("later")), outcome(tryProxy.run("later")!));
+            for (const result of await Promise.all(pending)) expect(result).toEqual(["rejected", reason]);
             manual.finish("running");
-            expect(await settled(running)).toEqual(["resolved", "running"]);
+            await expect(running).resolves.toBe("running");
             expect(manual.started).toEqual(["running"]);
         });
 
         it("rejects calls on a signal that was aborted from the start", async () => {
             controller.abort();
-            const { proxy } = startProxy(Account, controller.signal);
-            expect((await settled(proxy.deposit("a", 1)))[0]).toBe("rejected");
-        });
-    });
-
-    it("settles every call when close() comes while some still wait for room", async () => {
-        const { proxy, close } = startProxy(Account, controller.signal, { bufferSizePerPartition: 1 });
-        const calls = [1, 2, 3, 4, 5].map((n) => proxy.deposit("a", n));
-        const results = Promise.all(calls.map(settled));
-        await close();
-        expect((await results).map(([outcome]) => outcome)).not.toContain("HUNG");
-    });
-
-    describe("callTimeoutMs", () => {
-        it("rejects a stuck call and those behind it, never runs the latter, and keeps the shard until the former ends", async () => {
-            const manual = new Manual();
-            const { proxy, close } = startProxyFrom(() => manual, controller.signal, { callTimeoutMs: 40 });
-            const stuck = settled(proxy.run("stuck"));
-            const behind = settled(proxy.run("behind"));
-            const [[, first], [, second]] = await Promise.all([stuck, behind]);
-            expect(first).toBeInstanceOf(CallTimeoutError);
-            expect(first).toMatchObject({ method: "run", started: true });
-            expect(second).toBeInstanceOf(CallTimeoutError);
-            expect(second).toMatchObject({ method: "run", started: false });
-
-            // Still held: running the next one now would overlap the stuck one.
-            const next = proxy.run("next");
-            await tick();
-            expect(manual.started).toEqual(["stuck"]);
-            manual.finish("stuck");
-            await tick(15);
-            expect(manual.started).toEqual(["stuck", "next"]);
-            manual.finish("next");
-            await expect(next).resolves.toBe("next");
+            const { proxy, close } = startProxy(Account, controller.signal);
+            await expect(proxy.deposit("a", 1)).rejects.toBe(controller.signal.reason);
             await close();
         });
 
-        it("leaves other shards alone", async () => {
-            const { proxy } = startProxyFrom(() => new Manual(), controller.signal, {
-                partitionCount: 2,
-                keyExtractor: (_m, args) => Number(args[0]),
-                callTimeoutMs: 40,
-            });
-            const stuck = settled(proxy.run("0"));
-            const other = proxy.run("1");
-            await tick();
-            await expect(settled(other)).resolves.toMatchObject(["rejected", { started: true }]);
-            await expect(stuck).resolves.toMatchObject(["rejected", { started: true }]);
+        it("still makes close() wait for the running method", async () => {
+            const manual = new Manual();
+            const { proxy, close } = startProxyFrom(() => manual, controller.signal);
+            const events: string[] = [];
+            const running = proxy.run("running").then(() => events.push("method finished"));
+            const queued = outcome(proxy.run("queued"));
+            await manual.start("running");
+
+            controller.abort();
+            const closing = close().then(() => events.push("closed"));
+            await queued;
+            await new Promise((r) => setTimeout(r, 20)); // A close() that does not wait ends in here.
+            expect(events).toEqual([]);
+
+            manual.finish("running");
+            await Promise.all([running, closing]);
+            expect(events).toEqual(["method finished", "closed"]);
+            expect(manual.started).toEqual(["running"]);
+        });
+    });
+
+    describe("close()", () => {
+        it("runs the calls in the queue and rejects those waiting for room", async () => {
+            const { proxy, close } = startProxy(Account, controller.signal, { bufferSizePerPartition: 1 });
+            const calls = [1, 2, 3, 4].map((n) => outcome(proxy.deposit("a", n)));
+            await close();
+            const results = await Promise.all(calls);
+            expect(results.slice(0, 2)).toEqual([["resolved", 1], ["resolved", 3]]);
+            for (const [how, error] of results.slice(2)) {
+                expect(how).toBe("rejected");
+                expect(String(error)).toMatch(/closed/);
+            }
         });
 
-        it("must be positive", () => {
-            for (const callTimeoutMs of [0, -1, NaN]) {
+        it("can be called more than once, and every call waits", async () => {
+            const manual = new Manual();
+            const { proxy, close } = startProxyFrom(() => manual, controller.signal);
+            const running = proxy.run("running");
+            await manual.start("running");
+            let closed = 0;
+            const closing = [close(), close()].map((closing) => closing.then(() => closed++));
+            await new Promise((r) => setTimeout(r, 20)); // A close() that does not wait ends in here.
+            expect(closed).toBe(0);
+            manual.finish("running");
+            await Promise.all([running, ...closing, close()]);
+        });
+    });
+
+    describe("callTimeoutMs", () => {
+        beforeEach(() => void vi.useFakeTimers());
+        afterEach(() => void vi.useRealTimers());
+
+        it("rejects a stuck call and those behind it, never runs the latter, and keeps the shard until the former ends", async () => {
+            const manual = new Manual();
+            const { proxy, close } = startProxyFrom(() => manual, controller.signal, {
+                bufferSizePerPartition: 1,
+                callTimeoutMs: 1000,
+            });
+            const calls = ["stuck", "queued", "waiting for room"].map((id) => outcome(proxy.run(id)));
+            await vi.advanceTimersByTimeAsync(1000);
+            const errors = (await Promise.all(calls)).map(([, error]) => error);
+            for (const error of errors) expect(error).toBeInstanceOf(CallTimeoutError);
+            expect(errors.map((error) => (error as CallTimeoutError).started)).toEqual([true, false, false]);
+
+            // Still held: running the next one now would overlap the stuck one.
+            const next = proxy.run("next");
+            await vi.advanceTimersByTimeAsync(500);
+            expect(manual.started).toEqual(["stuck"]);
+            manual.finish("stuck");
+            await vi.advanceTimersByTimeAsync(100);
+            expect(manual.started).toEqual(["stuck", "next"]);
+            manual.finish("next");
+            await expect(next).resolves.toBe("next");
+            await Promise.all([close(), vi.runAllTimersAsync()]);
+        });
+
+        it("leaves other shards alone", async () => {
+            const shards = [new Manual(), new Manual()];
+            const { proxy } = startProxyFrom((i) => shards[i], controller.signal, {
+                partitionCount: 2,
+                keyExtractor: byFirstArg,
+                callTimeoutMs: 1000,
+            });
+            const stuck = outcome(proxy.run("0"));
+            await vi.advanceTimersByTimeAsync(1000);
+            await expect(stuck).resolves.toMatchObject(["rejected", { started: true }]);
+
+            const other = proxy.run("1");
+            await shards[1].start("1");
+            shards[1].finish("1");
+            await expect(other).resolves.toBe("1");
+        });
+
+        it("does not run a call whose time passed while the event loop was held, before its timer could fire", async () => {
+            vi.useRealTimers();
+            const manual = new Manual();
+            const { proxy, close } = startProxyFrom(() => manual, controller.signal, { callTimeoutMs: 5 });
+            const call = outcome(proxy.run("too late"));
+            const until = performance.now() + 20;
+            while (performance.now() < until);
+            await expect(call).resolves.toMatchObject(["rejected", { name: "CallTimeoutError", started: false }]);
+            expect(manual.started).toEqual([]);
+            await close();
+        });
+
+        it("settles a call once when the time runs out and the signal aborts together", async () => {
+            const manual = new Manual();
+            const { proxy, close } = startProxyFrom(() => manual, controller.signal, { callTimeoutMs: 1000 });
+            const running = outcome(proxy.run("running"));
+            const queued = outcome(proxy.run("queued"));
+            setTimeout(() => controller.abort(), 1000);
+            await vi.advanceTimersByTimeAsync(1000);
+            await expect(running).resolves.toMatchObject(["rejected", { name: "CallTimeoutError", started: true }]);
+            await expect(queued).resolves.toMatchObject(["rejected", { name: "CallTimeoutError", started: false }]);
+            manual.finish("running");
+            await Promise.all([close(), vi.runAllTimersAsync()]);
+            expect(manual.started).toEqual(["running"]);
+        });
+
+        it("must fit a timer", () => {
+            for (const callTimeoutMs of [0, -1, NaN, Infinity, 2 ** 31]) {
                 expect(() => startProxy(Account, controller.signal, { callTimeoutMs })).toThrow(/callTimeoutMs/);
             }
         });
@@ -316,18 +464,18 @@ describe("startProxy", () => {
             const manual = new Manual();
             const { proxy, tryProxy, close } = startProxyFrom(() => manual, controller.signal, { bufferSizePerPartition: 1 });
             const running = proxy.run("running");
-            await tick();
+            await manual.start("running");
             const queued = tryProxy.run("queued");
             expect(queued).toBeInstanceOf(Promise);
             expect(tryProxy.run("refused")).toBeUndefined();
 
             manual.finish("running");
             await running;
-            await tick(15);
+            await manual.start("queued");
             const accepted = tryProxy.run("accepted");
             expect(accepted).toBeInstanceOf(Promise);
             manual.finish("queued");
-            await tick(15);
+            await manual.start("accepted");
             manual.finish("accepted");
             await expect(Promise.all([queued, accepted])).resolves.toEqual(["queued", "accepted"]);
             expect(manual.started).toEqual(["running", "queued", "accepted"]);
@@ -359,16 +507,69 @@ describe("startProxy", () => {
             const { proxy, close } = startProxyFrom(
                 (index) => {
                     built.push(index);
-                    return { size: 3, where: () => index, async twice(x: number) { return x * 2; } };
+                    return { size: 3, where: (_key: number) => index, async twice(x: number) { return x * 2; } };
                 },
                 controller.signal,
-                { partitionCount: 3, keyExtractor: (_m, args) => Number(args[0] ?? 2) }
+                { partitionCount: 3, keyExtractor: byFirstArg }
             );
             expect(built).toEqual([0, 1, 2]);
-            await expect(proxy.where()).resolves.toBe(2);
+            await expect(proxy.where(2)).resolves.toBe(2);
             await expect(proxy.twice(4)).resolves.toBe(8);
             expect(() => proxy.size).toThrow(/not a method/);
             await close();
+        });
+
+        it("treats a getter as a property, without running it", async () => {
+            const getter = vi.fn(() => () => "value");
+            const { proxy, close } = startProxyFrom(
+                () => Object.defineProperty({} as { read: () => string }, "read", { get: getter }),
+                controller.signal
+            );
+            expect(() => proxy.read).toThrow(/not a method/);
+            expect(getter).not.toHaveBeenCalled();
+            await close();
+        });
+
+        it("keeps the shard going when looking a method up throws", async () => {
+            const { proxy, close } = startProxyFrom(
+                (index) => {
+                    const target = { read: () => "read", ping: () => "ok" };
+                    if (index === 0) return target;
+                    return Object.defineProperty(target, "read", {
+                        get() {
+                            throw new Error("disconnected");
+                        },
+                    });
+                },
+                controller.signal,
+                { partitionCount: 2, keyExtractor: () => 1 }
+            );
+            await expect(proxy.read()).rejects.toThrow("disconnected");
+            await expect(proxy.ping()).resolves.toBe("ok");
+            await close();
+        });
+
+        it("accepts an object that is itself a Proxy, such as another proxxy", async () => {
+            const inner = startProxy(Account, controller.signal);
+            const outer = startProxyFrom(() => inner.proxy, controller.signal);
+            await expect(outer.proxy.deposit("a", 3)).resolves.toBe(3);
+            await outer.close();
+            await inner.close();
+        });
+
+        it("throws what the factory throws, and listens to nothing afterwards", () => {
+            const listen = vi.spyOn(controller.signal, "addEventListener");
+            expect(() =>
+                startProxyFrom(
+                    (index) => {
+                        if (index === 1) throw new Error("no connection");
+                        return new Manual();
+                    },
+                    controller.signal,
+                    { partitionCount: 3 }
+                )
+            ).toThrow("no connection");
+            expect(listen).not.toHaveBeenCalled();
         });
     });
 

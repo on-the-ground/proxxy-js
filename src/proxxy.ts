@@ -7,6 +7,9 @@ type Shape = Record<string | symbol, unknown>;
 type QueuedCall = {
     method: string | symbol;
     args: unknown[];
+    partition: number;
+    /** On the `performance.now()` clock. */
+    deadline: number;
     resolve: (value: unknown) => void;
     reject: (error: unknown) => void;
 };
@@ -32,7 +35,10 @@ export type ProxyHandle<P, R = unknown> = {
      * does not run. Shares its queues with `proxy`.
      */
     tryProxy: R;
-    /** Stops accepting calls and resolves once every shard has drained. */
+    /**
+     * Stops accepting calls and resolves once no method is running or will run. Calls already in a
+     * queue still run, unless the signal aborts; calls still waiting for room are rejected.
+     */
     close: () => Promise<void>;
 };
 
@@ -51,7 +57,8 @@ export type ProxyOptions = {
     /**
      * Rejects a call with `CallTimeoutError` this long after it was made, time in the queue included.
      * A call still queued by then never runs. One already running keeps its shard until it actually
-     * finishes, because the next call would otherwise overlap it. Defaults to no limit.
+     * finishes, because the next call would otherwise overlap it. At most 2147483647, the longest
+     * delay a timer can hold. Defaults to no limit.
      */
     callTimeoutMs?: number;
 };
@@ -91,14 +98,14 @@ export function startProxy<T extends object>(
 ): ProxyHandle<Proxied<T>, TryProxied<T>> {
     // The shape comes straight from the class prototype. This only sees conventional prototype
     // methods — arrow-function class fields live on the instance and won't be recognized here.
-    const shape = constructor.prototype as Shape;
-    return start(() => new constructor(), (method) => typeof shape[method] === "function", signal, options);
+    return start(() => new constructor(), () => constructor.prototype as Shape, signal, options);
 }
 
 /**
  * `startProxy` for objects that are built by a function rather than a no-argument class, such as
  * an adapter that closes over its connection. `factory` is called once per shard, up front, and
- * any function found on the first object it returns is a method, however it was defined.
+ * any function found on the first object it returns is a method, however it was defined. A getter
+ * is a property, even if it returns a function.
  *
  * Shards are independent only if the factory returns a new object each time. Returning the same
  * one is fine when it holds no state of its own; sharding then only orders and limits the calls.
@@ -108,51 +115,68 @@ export function startProxyFrom<T extends object>(
     signal: AbortSignal,
     options: ProxyOptions = {}
 ): ProxyHandle<Proxied<T>, TryProxied<T>> {
-    let first: Shape | undefined;
-    const build = (partitionIndex: number) => {
-        const instance = factory(partitionIndex);
-        first ??= instance as Shape;
-        return instance;
-    };
-    return start(build, (method) => typeof first?.[method] === "function", signal, options);
+    return start(factory, (first) => first as Shape, signal, options);
 }
+
+/** Looks a method up without running getters, which would run outside the shard's queue. */
+function isMethod(shape: Shape, name: string | symbol): boolean {
+    for (let owner: unknown = shape; owner; owner = Object.getPrototypeOf(owner)) {
+        const property = Object.getOwnPropertyDescriptor(owner, name);
+        if (property) return typeof property.value === "function";
+    }
+    // Nothing declared, but the object may itself be a Proxy that makes up its methods.
+    return typeof shape[name] === "function";
+}
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 function start<T extends object>(
     factory: (partitionIndex: number) => T,
-    isMethod: (name: string | symbol) => boolean,
+    shapeOf: (first: T) => Shape,
     signal: AbortSignal,
     options: ProxyOptions
 ): ProxyHandle<Proxied<T>, TryProxied<T>> {
     const partitionCount = options.partitionCount ?? 1;
     const keyExtractor = options.keyExtractor ?? (() => 0);
     const {callTimeoutMs} = options;
-    if (callTimeoutMs !== undefined && !(callTimeoutMs > 0)) {
-        throw new RangeError("proxxy: callTimeoutMs must be positive");
+    if (callTimeoutMs !== undefined && !(callTimeoutMs > 0 && callTimeoutMs <= MAX_TIMER_MS)) {
+        throw new RangeError(`proxxy: callTimeoutMs must be positive and at most ${MAX_TIMER_MS}`);
     }
+
+    // Built once per partition, not per call — calls routed to a shard must observe each other's
+    // effects on the same instance, not start over from scratch every time. Built before any daemon,
+    // so a constructor or factory that throws leaves nothing running.
+    const instances = Array.from({length: partitionCount}, (_, i) => factory(i));
 
     // Calls that have not started, whether in a shard's queue or waiting for room in it. A call that
     // left this set early was already rejected, and its shard skips it.
     const unstarted = new Set<QueuedCall>();
+    // Per shard, the calls waiting for room, oldest first. Kept here rather than in the daemon's own
+    // waiting list so that a rejected call can leave it, and a newcomer cannot overtake it.
+    const waiting = instances.map(() => new Set<QueuedCall>());
     let closed = false;
-    // The daemons get a signal of their own because their loops end quietly only on the default
-    // reason; any other, as in abort(new Error("...")), would escape as an unhandled rejection.
-    const daemons = new AbortController();
 
     const router = new PartitionedDaemon<QueuedCall, SignalSource>(
         (partitionIndex) => {
-            // Built once per partition, not per call — calls routed to this shard must observe
-            // each other's effects on the same instance, not start over from scratch every time.
-            const instance = factory(partitionIndex);
+            const instance = instances[partitionIndex];
             return new Daemon<QueuedCall, SignalSource>(
-                daemons.signal,
+                // Never aborts: an aborted daemon stops waiting for the method it is running, and
+                // then close() would resolve too early. See onAbort.
+                new AbortController().signal,
                 async (_ctx, call) => {
+                    admitWaiting(partitionIndex);
                     if (!unstarted.delete(call)) return;
-                    const fn = (instance as Shape)[call.method];
-                    if (typeof fn !== "function") {
-                        call.reject(new TypeError(`'${String(call.method)}' is not a method`));
+                    // The timer may be late when something held the event loop.
+                    if (performance.now() >= call.deadline) {
+                        call.reject(new CallTimeoutError(call.method, false, callTimeoutMs!));
                         return;
                     }
                     try {
+                        // Inside the try, because a getter or a Proxy may throw here.
+                        const fn = (instance as Shape)[call.method];
+                        if (typeof fn !== "function") {
+                            throw new TypeError(`'${String(call.method)}' is not a method`);
+                        }
                         call.resolve(await (fn as (...a: unknown[]) => unknown).apply(instance, call.args));
                     } catch (e) {
                         call.reject(e);
@@ -162,27 +186,48 @@ function start<T extends object>(
             );
         },
         partitionCount,
-        (call) => keyExtractor(call.method, call.args)
+        (call) => call.partition
     );
 
-    // The daemons stop taking calls from their queues on abort, so nobody else would settle these.
+    /** Queues a call if its shard has room and nobody was there first. */
+    const enqueue = (call: QueuedCall) => waiting[call.partition].size === 0 && router.tryPushEvent(call);
+
+    const admitWaiting = (partition: number) => {
+        for (const call of waiting[partition]) {
+            if (!router.tryPushEvent(call)) break;
+            waiting[partition].delete(call);
+        }
+    };
+
+    const partitionOf = (method: string | symbol, args: unknown[]) => {
+        const key = keyExtractor(method, args);
+        if (!Number.isInteger(key)) throw new TypeError(`proxxy: keyExtractor must return an integer, got ${key}`);
+        return ((key % partitionCount) + partitionCount) % partitionCount;
+    };
+
+    const closedError = (method: string | symbol) =>
+        new Error(`proxxy: cannot dispatch '${String(method)}', proxy is closed`);
+
+    // Closes the queues rather than stopping the daemons: they skip the rejected calls, and end once
+    // the method they are running has finished.
     const onAbort = () => {
         for (const call of unstarted) call.reject(signal.reason);
-        unstarted.clear();
-        daemons.abort();
+        void router.close();
     };
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, {once: true});
 
-    /** Hands a new call to `push`. Its promise settles no later than the timeout or the abort. */
+    /** Hands a new call to `push`, which queues it, has it wait for room, or drops it. */
     const dispatch = (method: string | symbol, args: unknown[], push: (call: QueuedCall) => void) =>
         new Promise<unknown>((resolve, reject) => {
             if (signal.aborted) return reject(signal.reason);
-            if (closed) return reject(new Error(`proxxy: cannot dispatch '${String(method)}', proxy is closed`));
+            if (closed) return reject(closedError(method));
             let timer: ReturnType<typeof setTimeout> | undefined;
             const call: QueuedCall = {
                 method,
                 args,
+                partition: partitionOf(method, args), // If it throws, the promise rejects.
+                deadline: callTimeoutMs === undefined ? Infinity : performance.now() + callTimeoutMs,
                 resolve: (value) => {
                     clearTimeout(timer);
                     resolve(value);
@@ -190,6 +235,7 @@ function start<T extends object>(
                 reject: (error) => {
                     clearTimeout(timer);
                     unstarted.delete(call);
+                    waiting[call.partition].delete(call);
                     reject(error);
                 },
             };
@@ -200,24 +246,18 @@ function start<T extends object>(
                 );
             }
             unstarted.add(call);
-            try {
-                push(call);
-            } catch (e) {
-                call.reject(e); // keyExtractor threw.
-            }
+            push(call);
         });
 
     const waitForRoom = (method: string | symbol, args: unknown[]) =>
         dispatch(method, args, (call) => {
-            router.pushEvent(call).then((accepted) => {
-                if (!accepted) call.reject(new Error(`proxxy: cannot dispatch '${String(method)}', proxy is closed`));
-            }, call.reject);
+            if (!enqueue(call)) waiting[call.partition].add(call);
         });
 
     const refuseWhenFull = (method: string | symbol, args: unknown[]) => {
         let refused = false;
         const result = dispatch(method, args, (call) => {
-            refused = !router.tryPushEvent(call);
+            refused = !enqueue(call);
             if (refused) {
                 // Settles the promise nobody will see, which also clears its timer.
                 unstarted.delete(call);
@@ -227,12 +267,13 @@ function start<T extends object>(
         return refused ? undefined : result;
     };
 
+    const shape = shapeOf(instances[0]);
     const proxied = (call: (method: string | symbol, args: unknown[]) => unknown) =>
         new Proxy({} as object, {
             get(_target, method: string | symbol) {
                 // State lives per-shard now, so there's no single coherent value to hand back for a
                 // plain field read — only methods (routed and queued per shard) are supported.
-                if (!isMethod(method)) {
+                if (!isMethod(shape, method)) {
                     throw new TypeError(
                         `proxxy: '${String(method)}' is not a method — direct property access isn't supported on a sharded proxy`
                     );
@@ -254,6 +295,7 @@ function start<T extends object>(
         tryProxy: proxied(refuseWhenFull) as TryProxied<T>,
         close: async () => {
             closed = true;
+            for (const calls of waiting) for (const call of calls) call.reject(closedError(call.method));
             await router.close();
             signal.removeEventListener("abort", onAbort);
         },

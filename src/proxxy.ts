@@ -7,9 +7,10 @@ type Shape = Record<string | symbol, unknown>;
 type QueuedCall = {
     method: string | symbol;
     args: unknown[];
-    partition: number;
     /** On the `performance.now()` clock. */
     deadline: number;
+    /** Aborts when the call is rejected, which takes it out of the line for room. */
+    rejected: AbortSignal;
     resolve: (value: unknown) => void;
     reject: (error: unknown) => void;
 };
@@ -154,9 +155,6 @@ function start<T extends object>(
     // Calls that have not started, whether in a shard's queue or waiting for room in it. A call that
     // left this set early was already rejected, and its shard skips it.
     const unstarted = new Set<QueuedCall>();
-    // Per shard, the calls waiting for room, oldest first. Kept here rather than in the daemon's own
-    // waiting list so that a rejected call can leave it, and a newcomer cannot overtake it.
-    const waiting = instances.map(() => new Set<QueuedCall>());
     let closed = false;
 
     const router = new PartitionedDaemon<QueuedCall, SignalSource>(
@@ -167,7 +165,6 @@ function start<T extends object>(
                 // then close() would resolve too early. See onAbort.
                 new AbortController().signal,
                 async (_ctx, call) => {
-                    admitWaiting(partitionIndex);
                     if (!unstarted.delete(call)) return;
                     // The timer may be late when something held the event loop.
                     if (performance.now() >= call.deadline) {
@@ -189,24 +186,12 @@ function start<T extends object>(
             );
         },
         partitionCount,
-        (call) => call.partition
-    );
-
-    /** Queues a call if its shard has room and nobody was there first. */
-    const enqueue = (call: QueuedCall) => waiting[call.partition].size === 0 && router.tryPushEvent(call);
-
-    const admitWaiting = (partition: number) => {
-        for (const call of waiting[partition]) {
-            if (!router.tryPushEvent(call)) break;
-            waiting[partition].delete(call);
+        ({method, args}) => {
+            const key = keyExtractor(method, args);
+            if (!Number.isInteger(key)) throw new TypeError(`proxxy: keyExtractor must return an integer, got ${key}`);
+            return key;
         }
-    };
-
-    const partitionOf = (method: string | symbol, args: unknown[]) => {
-        const key = keyExtractor(method, args);
-        if (!Number.isInteger(key)) throw new TypeError(`proxxy: keyExtractor must return an integer, got ${key}`);
-        return ((key % partitionCount) + partitionCount) % partitionCount;
-    };
+    );
 
     const closedError = (method: string | symbol) =>
         new Error(`proxxy: cannot dispatch '${String(method)}', proxy is closed`);
@@ -220,20 +205,22 @@ function start<T extends object>(
     if (signal.aborted) onAbort();
     else signal.addEventListener("abort", onAbort, {once: true});
 
-    /** Hands a new call to `push`, which queues it, has it wait for room, or drops it. */
+    /**
+     * Hands a new call to `push`, which queues it, has it wait for room, or drops it. That runs
+     * keyExtractor, which may take its time, throw, or even abort or close. The call is registered
+     * and its time runs by then, so each of these settles it like any other call.
+     */
     const dispatch = (method: string | symbol, args: unknown[], push: (call: QueuedCall) => void) =>
         new Promise<unknown>((resolve, reject) => {
-            const deadline = callTimeoutMs === undefined ? Infinity : performance.now() + callTimeoutMs;
-            const partition = partitionOf(method, args); // If it throws, the promise rejects.
-            // Checked after keyExtractor, which may itself abort or close.
             if (signal.aborted) return reject(signal.reason);
             if (closed) return reject(closedError(method));
             let timer: ReturnType<typeof setTimeout> | undefined;
+            const rejected = new AbortController();
             const call: QueuedCall = {
                 method,
                 args,
-                partition,
-                deadline,
+                deadline: callTimeoutMs === undefined ? Infinity : performance.now() + callTimeoutMs,
+                rejected: rejected.signal,
                 resolve: (value) => {
                     clearTimeout(timer);
                     resolve(value);
@@ -241,8 +228,8 @@ function start<T extends object>(
                 reject: (error) => {
                     clearTimeout(timer);
                     unstarted.delete(call);
-                    waiting[call.partition].delete(call);
                     reject(error);
+                    rejected.abort();
                 },
             };
             if (callTimeoutMs !== undefined) {
@@ -252,18 +239,26 @@ function start<T extends object>(
                 );
             }
             unstarted.add(call);
-            push(call);
+            try {
+                push(call);
+            } catch (e) {
+                call.reject(e);
+            }
         });
 
     const waitForRoom = (method: string | symbol, args: unknown[]) =>
         dispatch(method, args, (call) => {
-            if (!enqueue(call)) waiting[call.partition].add(call);
+            router.pushEvent(call, {signal: call.rejected}).then((accepted) => {
+                if (!accepted) call.reject(closedError(method)); // Or rejected before, and then this does nothing.
+            }, call.reject);
         });
 
     const refuseWhenFull = (method: string | symbol, args: unknown[]) => {
         let refused = false;
         const result = dispatch(method, args, (call) => {
-            refused = !enqueue(call);
+            if (router.tryPushEvent(call)) return;
+            if (closed) return call.reject(closedError(method));
+            refused = unstarted.has(call); // Unless keyExtractor aborted, which rejected it.
             if (refused) {
                 // Settles the promise nobody will see, which also clears its timer.
                 unstarted.delete(call);
@@ -301,7 +296,6 @@ function start<T extends object>(
         tryProxy: proxied(refuseWhenFull) as TryProxied<T>,
         close: async () => {
             closed = true;
-            for (const calls of waiting) for (const call of calls) call.reject(closedError(call.method));
             await router.close();
             signal.removeEventListener("abort", onAbort);
         },

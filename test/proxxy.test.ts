@@ -401,6 +401,22 @@ describe("startProxy", () => {
         }
     });
 
+    it("does not ask keyExtractor about calls made after an abort or close", async () => {
+        const keyExtractor = vi.fn(() => {
+            throw new Error("unexpected");
+        });
+        const aborted = startProxy(Account, controller.signal, { keyExtractor });
+        const closed = startProxy(Account, new AbortController().signal, { keyExtractor });
+        const reason = new Error("shutting down");
+        controller.abort(reason);
+        await closed.close();
+        for (const via of ["proxy", "tryProxy"] as const) {
+            await expect(aborted[via].deposit("a", 1)).rejects.toBe(reason);
+            await expect(closed[via].deposit("a", 1)).rejects.toThrow(/closed/);
+        }
+        expect(keyExtractor).not.toHaveBeenCalled();
+    });
+
     describe("callTimeoutMs", () => {
         beforeEach(() => void vi.useFakeTimers());
         afterEach(() => void vi.useRealTimers());
@@ -456,6 +472,26 @@ describe("startProxy", () => {
             await expect(call).resolves.toMatchObject(["rejected", { name: "CallTimeoutError", started: false }]);
             expect(manual.started).toEqual([]);
             await close();
+        });
+
+        it("does not start the time over after keyExtractor", async () => {
+            const manual = new Manual();
+            const { proxy, close } = startProxyFrom(() => manual, controller.signal, {
+                callTimeoutMs: 1000,
+                keyExtractor: () => {
+                    vi.advanceTimersByTime(600);
+                    return 0;
+                },
+            });
+            const settled = vi.fn();
+            const call = outcome(proxy.run("slow"));
+            void call.then(settled);
+            await vi.advanceTimersByTimeAsync(399);
+            expect(settled).not.toHaveBeenCalled();
+            await vi.advanceTimersByTimeAsync(1);
+            await expect(call).resolves.toMatchObject(["rejected", { name: "CallTimeoutError", started: true }]);
+            manual.finish("slow");
+            await Promise.all([close(), vi.runAllTimersAsync()]);
         });
 
         it("counts the time that keyExtractor takes", async () => {

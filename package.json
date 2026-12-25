@@ -39,7 +39,7 @@
     "queue"
   ],
   "dependencies": {
-    "@on-the-ground/daemonizer": "^0.2.2"
+    "@on-the-ground/daemonizer": "^1.0.0"
   },
   "devDependencies": {
     "@rollup/plugin-typescript": "^12.1.4",

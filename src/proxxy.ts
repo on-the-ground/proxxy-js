@@ -44,7 +44,7 @@ export type ProxyHandle<P, R = unknown> = {
 };
 
 export type ProxyOptions = {
-    /** Number of independent shards, each backed by its own instance of `constructor`. Defaults to 1 (no sharding). */
+    /** Number of independent shards, each backed by its own instance of `constructor`. Positive safe integer; defaults to 1. */
     partitionCount?: number;
     /**
      * Routes a call to a shard by hashing a key derived from it (e.g. an entity id in `args`).
@@ -53,7 +53,7 @@ export type ProxyOptions = {
      * Defaults to always routing to shard 0, which is only correct when `partitionCount` is 1.
      */
     keyExtractor?: KeyExtractor;
-    /** Queue capacity per shard. Defaults to the underlying daemon's default (10). */
+    /** Queue capacity per shard. Positive safe integer; defaults to the underlying daemon's default (10). */
     bufferSizePerPartition?: number;
     /**
      * Rejects a call with `CallTimeoutError` this long after it was made, time in the queue included.
@@ -142,7 +142,13 @@ function start<T extends object>(
 ): ProxyHandle<Proxied<T>, TryProxied<T>> {
     const partitionCount = options.partitionCount ?? 1;
     const keyExtractor = options.keyExtractor ?? (() => 0);
-    const {callTimeoutMs} = options;
+    const {callTimeoutMs, bufferSizePerPartition} = options;
+    if (!Number.isSafeInteger(partitionCount) || partitionCount <= 0) {
+        throw new RangeError("proxxy: partitionCount must be a positive safe integer");
+    }
+    if (bufferSizePerPartition !== undefined && (!Number.isSafeInteger(bufferSizePerPartition) || bufferSizePerPartition <= 0)) {
+        throw new RangeError("proxxy: bufferSizePerPartition must be a positive safe integer");
+    }
     if (callTimeoutMs !== undefined && !(callTimeoutMs > 0 && callTimeoutMs <= MAX_TIMER_MS)) {
         throw new RangeError(`proxxy: callTimeoutMs must be positive and at most ${MAX_TIMER_MS}`);
     }
@@ -182,7 +188,7 @@ function start<T extends object>(
                         call.reject(e);
                     }
                 },
-                options.bufferSizePerPartition
+                bufferSizePerPartition
             );
         },
         partitionCount,

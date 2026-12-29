@@ -74,6 +74,10 @@ see each other's state, keep it per key inside the instance, as `balances` does 
 
 ### Backpressure
 
+**Compatibility note:** `partitionCount` and `bufferSizePerPartition` must be positive safe integers.
+Passing a fraction or `NaN` now throws a `RangeError` naming the option before any shard starts.
+Omit the options for the defaults of one shard and ten queued calls per shard.
+
 Each shard runs one call at a time and queues up to `bufferSizePerPartition` more (default 10).
 A caller chooses what happens when that queue is full:
 

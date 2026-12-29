@@ -417,6 +417,17 @@ describe("startProxy", () => {
         expect(keyExtractor).not.toHaveBeenCalled();
     });
 
+    describe("queue options", () => {
+        it.each(["partitionCount", "bufferSizePerPartition"] as const)("validates %s before starting a shard", (name) => {
+            const factory = vi.fn(() => new Account());
+            for (const value of [NaN, 1.5, 0, -1, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+                const start = () => startProxyFrom(factory, controller.signal, { [name]: value });
+                expect(start).toThrow(new RangeError(`proxxy: ${name} must be a positive safe integer`));
+            }
+            expect(factory).not.toHaveBeenCalled();
+        });
+    });
+
     describe("callTimeoutMs", () => {
         beforeEach(() => void vi.useFakeTimers());
         afterEach(() => void vi.useRealTimers());
